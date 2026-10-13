@@ -3,7 +3,6 @@
 import argparse
 import json
 import math
-import signal
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -127,16 +126,17 @@ def search(
     dim: int,
     out: Path,
     on_snapshot: Callable[[int, dict], None] | None = None,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> dict | None:
     """Maximize `objective` over [-θ_range, θ_range]^dim with TuRBO-1, logging to `<out>/trials.json`; returns the evaluated trial with the best GP posterior mean.
 
     The region's GP (unit-cube inputs, lengthscale prior scaled by the side) sees the θ=0 replicates plus every trial since the
     region started; success/failure and the center use its posterior mean. When the side drops below `tr_min` the region restarts
     from a fresh Sobol design of `n_sobol` points. Snapshots and the final pick take the highest posterior mean under the same
-    region-scaled GP fit over every trial (bo.pick's global prior, ~4√D lengthscales in the unit box, goes flat at large u).
+    region-scaled GP fit over every trial (a global unscaled prior, ~4√D lengthscales in the unit box, goes flat at large u).
 
-    Each trial's sem² is its observation noise. Resumes from the log (and turbo.json); a SIGUSR1/SIGTERM finishes the running
-    batch and returns None. `on_snapshot(step, pick)` fires after GP-guided batch 1, 2, 4, ... and the last with the current pick.
+    Each trial's sem² is its observation noise. Resumes from the log (and turbo.json); once `should_stop()` the running batch
+    finishes and search returns None. `on_snapshot(step, pick)` fires after GP-guided batch 1, 2, 4, ... and the last with the current pick.
     """
     trials_path = out / "trials.json"
     state_path = out / "turbo.json"
@@ -201,13 +201,10 @@ def search(
             means = gp.posterior(X).mean.squeeze(-1)
         return trials[int(means.argmax())], means.max().item()
 
-    stop = argparse.Namespace(requested=False)
     last_snapshot_done = False
-    for sig in (signal.SIGUSR1, signal.SIGTERM):
-        signal.signal(sig, lambda *_: setattr(stop, "requested", True))
     while (
         step := len({t["batch"] for t in trials if not t["design"]})
-    ) < args.n_evals and not stop.requested:
+    ) < args.n_evals and not should_stop():
         b = trials[-1]["batch"] + 1 if trials else 0
         design = region_design(state)
         done = len(trials) - state.restart_trial
@@ -270,7 +267,7 @@ def search(
         ):
             on_snapshot(step, region_pick(state)[0])
             last_snapshot_done = step == args.n_evals
-    if stop.requested:
+    if should_stop():
         print("stopped on signal; rerun to resume")
         return None
     # a resume that finds every batch done never enters the loop, so the last snapshot may still be owed

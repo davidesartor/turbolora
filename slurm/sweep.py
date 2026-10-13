@@ -1,4 +1,4 @@
-"""Paper-grid sweep driver: `status` prints coverage per cell, `submit` (dry-run unless --go) launches, resumes, stamps and backfills whatever is short.
+"""Paper-grid sweep driver: `status` prints coverage per cell, `submit` (dry-run unless --go) launches, resumes and backfills whatever is short.
 
 Usage: uv run slurm/sweep.py status | submit [--go] [--only <model/adapter/cfg regex>] [--stagger 45] [--time 2:00:00]
 """
@@ -8,15 +8,15 @@ import json
 import os
 import re
 import subprocess
-import time
 from pathlib import Path
 
 from turbolora.models import MODELS
 
 RUNS = Path("outputs/runs")
-IDLE_HOURS = 3  # a running job whose progress file is older than this is stuck (math-verify hang)
 U = (1, 2, 4, 8, 16, 64, 256)
-TURBO_MAX_U = 16  # turbo u64/u256 left out of the grid since 2026-09-12; GRPO runs every u
+TURBO_MAX_U = (
+    16  # turbo u64/u256 left out of the grid since 2026-09-12; GRPO runs every u
+)
 GRID = {  # model -> (train tier, turbo/tinylora u's); ranks and batches are the same everywhere
     "qwen2.5-1.5b": ("easy", U),
     "qwen2.5-1.5b-instruct": ("easy", U),
@@ -36,14 +36,13 @@ EXTRA_TASKS = {
 }
 DEEP_SEEDS, DEEP_US, DEEP_B4_US = 8, (1, 2, 4, 8), (1, 2, 4)
 # tinylora-grpo r2-u{1,2,4,8} and their noisy turbo b1-t1 twins (2026-10-01, u8 since 2026-10-07) get seeds 0-7, b4-t1 (2026-09-15) only u{1,2,4}; the rest 0-2
-SCRIPT = {
-    "lora-grpo": "train_lora",
-    "loraxs-grpo": "train_loraxs",
-    "tinylora-grpo": "train_tinylora",
-    "tinylora-turbo": "train_turbo",
-}
-CARDS_40G = "a40|l40s|a100-40g|a100-80g|h100"  # 7B GRPO and turbo (turbo on an L4 takes ~18 min/trial)
+CARDS_40G = "a40|l40s|a100-40g|a100-80g|h100|h200"  # 7B GRPO and turbo (turbo on an L4 takes ~18 min/trial)
 CARDS_24G = "l4|" + CARDS_40G
+CARDS_16G = (
+    "a16|a4000|" + CARDS_24G
+)  # 1.5B turbo peaks at 12 GB; an A16 run takes 15-22 h
+# every job goes to all four; the 40G+ cards live in the highvram pair (8 GPUs per user each), gpu/gpu-preempt keep the small ones
+PARTITIONS = "gpu-highvram,gpu-preempt-highvram,gpu,gpu-preempt"
 EVAL_TASKS = (
     "gsm8k",
     "math500",
@@ -69,7 +68,14 @@ def cells(us: tuple[int, ...], tag: str = "") -> list[tuple[str, str, int]]:
         + [("loraxs-grpo", f"r{r}", 3) for r in (1, 2, 8, 32)]
     ) + (
         [("tinylora-grpo", f"r2-u{u}{tag}", deep(u)) for u in us]
-        + [("tinylora-turbo", f"r2-u{u}-b4-t1{tag}", DEEP_SEEDS if u in DEEP_B4_US else 3) for u in turbo_us]
+        + [
+            (
+                "tinylora-turbo",
+                f"r2-u{u}-b4-t1{tag}",
+                DEEP_SEEDS if u in DEEP_B4_US else 3,
+            )
+            for u in turbo_us
+        ]
         + [("tinylora-turbo", f"r2-u{u}-b1-t1{tag}", deep(u)) for u in turbo_us]
         + [("tinylora-turbo", cfg, 3) for cfg in turbo]
     )
@@ -81,15 +87,15 @@ def twin_cfg(turbo_cfg: str) -> str:
 
 
 def queued_jobs() -> dict[tuple[str, int], dict]:
-    """(cfg dir, seed) -> job id/state/hours running; seed from the array index, else the comment."""
+    """(cfg dir, seed) -> job id/state; seed from the array index, else the comment."""
     out = subprocess.run(
-        ["squeue", "--me", "-r", "-h", "-o", "%i %k %K %T %M"],
+        ["squeue", "--me", "-r", "-h", "-o", "%i %k %K %T"],
         capture_output=True,
         text=True,
     ).stdout
     jobs = {}
     for line in out.splitlines():
-        job, comment, index, state, elapsed = line.split()
+        job, comment, index, state = line.split()
         if not comment.startswith("outputs/"):
             continue
         # seed = array index: `scontrol update job=$SLURM_JOB_ID` from one task used to retag the whole array with its seed dir;
@@ -97,13 +103,8 @@ def queued_jobs() -> dict[tuple[str, int], dict]:
         cfg_dir, seed = re.sub(r"/seed\d+$", "", comment), re.search(
             r"/seed(\d+)$", comment
         )
-        days, clock = elapsed.split("-") if "-" in elapsed else ("0", elapsed)
-        parts = [int(x) for x in clock.split(":")]
-        hours = (
-            int(days) * 24 + sum(x / 60**i for i, x in enumerate(reversed(parts))) / 60
-        )
         jobs[cfg_dir, int(index) if index != "N/A" else int(seed.group(1))] = dict(
-            job=job, state=state, hours=hours
+            job=job, state=state
         )
     return jobs
 
@@ -126,12 +127,8 @@ def eval_tasks_done(summary: Path) -> set[str]:
         return set()
 
 
-def idle_hours(path: Path) -> float:
-    return (time.time() - path.stat().st_mtime) / 3600 if path.is_file() else 0.0
-
-
 def seed_status(seed_dir: Path, adapter: str, queued: dict | None) -> tuple[str, str]:
-    """(state, detail): done | no-eval4 | unstamped | running | queued | hung | partial | missing."""
+    """(state, detail): done | no-eval4 | running | queued | partial | missing."""
     if not seed_dir.is_dir():
         return ("queued" if queued else "missing"), ""
     try:  # a seed dir archived for a rerun can vanish mid-scan
@@ -161,18 +158,9 @@ def seed_status(seed_dir: Path, adapter: str, queued: dict | None) -> tuple[str,
     except (json.JSONDecodeError, IndexError):
         detail = "0t" if turbo else "0s"
     if queued and queued["state"] == "RUNNING":
-        stuck = queued["hours"] > IDLE_HOURS and idle_hours(progress) > IDLE_HOURS
-        return ("hung" if stuck else "running"), f"{detail},{queued['job']}"
+        return "running", f"{detail},{queued['job']}"
     if queued:
         return "queued", detail
-    # GRPO killed between the final eval@4 and the run.json stamp: nothing left to train
-    live_checkpoints = [
-        c
-        for c in seed_dir.glob("checkpoint-*")
-        if (c / "adapter_model.safetensors").is_file()
-    ]
-    if adapter != "tinylora-turbo" and has_eval4 and not live_checkpoints:
-        return "unstamped", f"step-{step}"
     return "partial", detail
 
 
@@ -240,26 +228,6 @@ def groupby(rows: list[dict], keys: tuple[str, ...]) -> dict[tuple, list[dict]]:
     return groups
 
 
-def stamp(seed_dir: Path, go: bool) -> None:
-    """Write the finish stamp grpo.run could not: steps from the last snapshot, hours/VRAM from curves.jsonl."""
-    step, _ = last_snapshot(seed_dir)
-    curves = [
-        json.loads(l) for l in (seed_dir / "curves.jsonl").read_text().splitlines()
-    ]
-    summary = json.loads((seed_dir / "run.json").read_text()) | dict(
-        steps=step,
-        train_hours=round(max(r.get("elapsed_hours", 0) for r in curves), 3),
-        peak_vram_gb=round(max(r.get("peak_vram_gib", 0) for r in curves), 2),
-    )
-    print(f"stamp {seed_dir} steps={step}")
-    if go:
-        (seed_dir / "run.json").write_text(json.dumps(summary, indent=1))
-        for husk in seed_dir.glob("checkpoint-*"):
-            for f in husk.iterdir():
-                f.unlink()
-            husk.rmdir()
-
-
 def sbatch(env: dict[str, str], args: list[str], go: bool) -> None:
     print(" ".join(f"{k}={v}" for k, v in env.items()), "sbatch", *args)
     if go:
@@ -274,25 +242,19 @@ def twin_ready(grpo_seed: Path) -> bool:
     return has_bases and has_v
 
 
-def submit(rows: list[dict], go: bool, stagger: int, time_limit: str | None) -> None:
-    """Stamp unstamped finishes, backfill missing eval@4, resume/launch every partial or missing seed (one array per cfg)."""
+def submit(
+    rows: list[dict], go: bool, stagger: int, time_limit: str | None, nice: int = 0
+) -> None:
+    """Backfill missing eval@4, resume/launch every partial or missing seed (one array per cfg)."""
     clock = ["-t", time_limit] if time_limit else []
     # SBATCH_EXCLUDE is not a slurm input variable, so the node list has to go on the command line
     off = ["-x", os.environ["EXCLUDE"]] if os.environ.get("EXCLUDE") else []
     for r in rows:
-        if r["state"] == "hung":
-            print(
-                f"hung: {r['cfg_dir']}/seed{r['seed']} ({r['detail']}); scancel it and resubmit"
-            )
-        elif r["state"] == "unstamped":
-            stamp(r["cfg_dir"] / f"seed{r['seed']}", go)
-        elif r["state"] == "no-eval4":
+        if r["state"] == "no-eval4":
             _, snapshot = last_snapshot(r["cfg_dir"] / f"seed{r['seed']}")
             opts = [
                 "-p",
-                "gpu,gpu-preempt",
-                "-q",
-                "normal",
+                PARTITIONS,
                 "--requeue",
                 *clock,
                 *off,
@@ -300,7 +262,7 @@ def submit(rows: list[dict], go: bool, stagger: int, time_limit: str | None) -> 
             ]
             sbatch(
                 dict(SAMPLES="4", ADAPTERS=str(snapshot), TASKS=" ".join(EVAL_TASKS)),
-                [*opts, "slurm/eval_tasks.sh"],
+                [*opts, "slurm/eval.sh"],
                 go,
             )
 
@@ -310,18 +272,30 @@ def submit(rows: list[dict], go: bool, stagger: int, time_limit: str | None) -> 
     ).items():
         seeds = [s for s in seeds if s["state"] in ("partial", "missing")]
         small = model.startswith("qwen2.5-1.5b")
-        constraint = CARDS_24G if small else CARDS_40G
+        constraint = (
+            CARDS_40G
+            if not small
+            else CARDS_16G if adapter == "tinylora-turbo" else CARDS_24G
+        )
         # u>16 is the large-u tail, not the headline: let every other job go first
         u = re.search(r"-u(\d+)", cfg)
-        last = ["--nice=1000"] if u and int(u[1]) > 16 else []
+        last = (
+            ["--nice=1000"]
+            if u and int(u[1]) > 16
+            else [f"--nice={nice}"] if nice else []
+        )
 
         def launch(seeds: list[dict], extra: list[str] = []) -> None:
             nonlocal delay
             # HF 429s and node black-holes when many jobs start at once: stagger the starts (chained jobs are spread by their twins)
             opts = [
+                "-J",
+                adapter,
                 "-a",
                 ",".join(str(s["seed"]) for s in seeds),
                 f"--comment={cfg_dir}",
+                "-p",
+                PARTITIONS,
                 f"--constraint={constraint}",
                 *clock,
                 *off,
@@ -331,8 +305,8 @@ def submit(rows: list[dict], go: bool, stagger: int, time_limit: str | None) -> 
             if delay and not extra:
                 opts.append(f"--begin=now+{delay}seconds")
             sbatch(
-                dict(MODEL=model, TASK=task, CFG=cfg),
-                [*opts, f"slurm/{SCRIPT[adapter]}.sh"],
+                dict(RUN=str(cfg_dir), TASK=task),
+                [*opts, "slurm/train.sh"],
                 go,
             )
             delay += stagger if not extra else 0
@@ -375,10 +349,16 @@ if __name__ == "__main__":
         "--time",
         help="sbatch -t for the launched jobs; short slices survive maintenance reservations, the watcher resubmits what times out",
     )
+    parser.add_argument(
+        "--nice",
+        type=int,
+        default=0,
+        help="sbatch --nice for the launched jobs, to queue them behind an earlier submit",
+    )
     args = parser.parse_args()
     rows = scan(args.only)
     (
         status(rows)
         if args.command == "status"
-        else submit(rows, args.go, args.stagger, args.time)
+        else submit(rows, args.go, args.stagger, args.time, args.nice)
     )

@@ -1,4 +1,4 @@
-"""Fixed-noise GP, denoised pick and search arguments shared by turbo.search."""
+"""Fixed-noise GP and search arguments shared by turbo.search."""
 
 import argparse
 import math
@@ -22,10 +22,23 @@ from gpytorch.mlls import ExactMarginalLogLikelihood
 Objective = Callable[
     [Float[Tensor, "B T"], int], list[tuple[float, float]]
 ]  # (θ batch, batch index) -> (mean, SEM) per row
-Search = Callable[[argparse.Namespace, Objective, int, Path, Callable[[int, dict], None] | None], dict | None]
+# (args, objective, dim, out, on_snapshot, should_stop) -> chosen trial, None when stopped early
+Search = Callable[
+    [
+        argparse.Namespace,
+        Objective,
+        int,
+        Path,
+        Callable[[int, dict], None] | None,
+        Callable[[], bool],
+    ],
+    dict | None,
+]
 
 
-def fit_gp(trials: list[dict], bounds: Float[Tensor, "2 D"] | None = None, region: float = 1.0) -> SingleTaskGP:
+def fit_gp(
+    trials: list[dict], bounds: Float[Tensor, "2 D"] | None = None, region: float = 1.0
+) -> SingleTaskGP:
     """GP on the objective with each trial's sem² as observation noise plus a learned noise floor (Matérn 5/2 ARD, normalized θ, standardized value).
 
     Lengthscales get the dimension-scaled prior LogNormal(√2 + log(region·√D), √3) with unit signal variance (Hvarfner 2024;
@@ -36,7 +49,9 @@ def fit_gp(trials: list[dict], bounds: Float[Tensor, "2 D"] | None = None, regio
     Yvar = torch.tensor([[t["sem"] ** 2] for t in trials], dtype=torch.float64)
     dim = X.shape[-1]
     loc = math.sqrt(2) + math.log(region * math.sqrt(dim))
-    kernel = MaternKernel(nu=2.5, ard_num_dims=dim, lengthscale_prior=LogNormalPrior(loc, math.sqrt(3)))
+    kernel = MaternKernel(
+        nu=2.5, ard_num_dims=dim, lengthscale_prior=LogNormalPrior(loc, math.sqrt(3))
+    )
     kernel.lengthscale = math.exp(loc)
     gp = SingleTaskGP(
         X,
@@ -47,11 +62,15 @@ def fit_gp(trials: list[dict], bounds: Float[Tensor, "2 D"] | None = None, regio
         outcome_transform=Standardize(m=1),
     )
     # the floor absorbs misfit beyond the binomial sem; the model holds the sem² already in standardized units
-    gp.likelihood = FixedNoiseGaussianLikelihood(noise=gp.likelihood.noise.detach(), learn_additional_noise=True).to(X)
+    gp.likelihood = FixedNoiseGaussianLikelihood(
+        noise=gp.likelihood.noise.detach(), learn_additional_noise=True
+    ).to(X)
     mll = ExactMarginalLogLikelihood(gp.likelihood, gp)
     try:
         fit_gpytorch_mll(mll)
-    except ModelFittingError:  # L-BFGS line search can die on near-flat MLLs; Adam is slower but does not
+    except (
+        ModelFittingError
+    ):  # L-BFGS line search can die on near-flat MLLs; Adam is slower but does not
         fit_gpytorch_mll(mll, optimizer=fit_gpytorch_mll_torch)
     return gp.eval()
 
@@ -91,15 +110,3 @@ def argument_parser() -> argparse.ArgumentParser:
         help="θ's evaluated per objective call (one vLLM batch, one LoRA each); 1 = sequential",
     )
     return parser
-
-
-def pick(trials: list[dict]) -> tuple[dict, float]:
-    """Denoised best-observed: the evaluated trial with the highest GP posterior mean (θ=0 competes like any other point)."""
-    if len({tuple(t["theta"]) for t in trials}) < 2:
-        return trials[0], trials[0]["value"]
-    gp = fit_gp(trials)
-    with torch.no_grad():
-        means = gp.posterior(
-            torch.tensor([t["theta"] for t in trials], dtype=torch.float64)
-        ).mean.squeeze(-1)
-    return trials[int(means.argmax())], means.max().item()

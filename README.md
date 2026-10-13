@@ -3,8 +3,7 @@
 Code for the experiments: TinyLoRA adapters on math reasoning, trained either by GRPO or by LlMBO, gradient-free
 Bayesian optimization (TuRBO-1) over their few trainable scalars, with LoRA and LoRA-XS as GRPO baselines.
 
-In the code LlMBO is the `turbo` path (`turbo.py`, `train_turbolora.py`, `slurm/train_turbo.sh`, run dirs
-`tinylora-turbo`), and the Python package is `turbolora`.
+In the code LlMBO is the `turbo` path (`turbo.py`, `train_turbolora.py`, run dirs `tinylora-turbo`), and the Python package is `turbolora`.
 
 ## Setup
 
@@ -36,20 +35,23 @@ src/turbolora/
   tasks.py            TASKS: SimpleRL-Zoo training tiers (easy/medium/hard), single-source gsm8k/math train sets,
                       eval benchmarks gsm8k/math500/aime24/amc23/minerva/olympiad; answer extraction, grading (math-verify), reward
   adapters.py         lora / loraxs / tinylora attach and export as a standard PEFT LoRA dir (vLLM loads it unchanged)
-  grpo.py             shared GRPO trainer (Unsloth + TRL, colocated vLLM rollouts), checkpoint/resume, snapshot evals
+  grpo.py             shared GRPO trainer (Unsloth + TRL, colocated vLLM rollouts), snapshot evals
   train_lora.py       GRPO entry points, one per adapter
   train_loraxs.py
   train_tinylora.py
-  bo.py               fixed-noise GP on logit pass rates, trial log, posterior-mean pick
-  turbo.py            TuRBO-1 trust-region search on bo.py's GP
+  bo.py               fixed-noise GP on logit pass rates
+  turbo.py            TuRBO-1 trust-region search on bo.py's GP, trial log, posterior-mean pick
   train_bo.py         BO objective: pass rate of a TinyLoRA θ on a random train subset, scored with vLLM
   train_turbolora.py  LlMBO entry point
   eval.py             vLLM eval of a base model or trained adapter (greedy, or --samples K at T=1)
+  lifecycle.py        run-dir bookkeeping: preemption, checkpoint resume, run.json stamps, SVD bases of a restart
+  patches.py          workarounds for Unsloth / vLLM / math-verify quirks, kept out of the core modules
 slurm/
-  train_{lora,loraxs,tinylora,turbo}.sh   one 3-seed array job per adapter config
-  eval_{baseline,tasks,train}.sh          standalone evals (training already evals every snapshot)
-  sweep.py                                status / submission of the full grid below
-  watch.sh                                optional watcher that resubmits unfinished seeds
+  train.sh     one 3-seed array job per run dir; the dir names the model, adapter and config
+  eval.sh      standalone evals (training already evals every snapshot)
+  env.sh       job environment and signal forwarding, sourced by both
+  sweep.py     status / submission of the full grid below
+  watch.sh     optional watcher that resubmits unfinished seeds
 dashboard/            local results browser (uv run dashboard/serve.py)
 tests/
 ```
@@ -72,14 +74,15 @@ records its resolved config in `run.json`.
 uv run -m turbolora.eval --model qwen2.5-7b --tasks gsm8k math500 aime24 amc23 minerva olympiad --max-tokens 1024
 uv run -m turbolora.eval --model qwen2.5-7b --tasks gsm8k math500 aime24 amc23 minerva olympiad --max-tokens 1024 --samples 4
 
-# GRPO, seeds 0-2 as an array; CFG names the run dir and sets the adapter size
-MODEL=qwen2.5-7b TASK=hard CFG=r32 sbatch slurm/train_lora.sh         # --rank 32
-MODEL=qwen2.5-7b TASK=hard CFG=r8 sbatch slurm/train_loraxs.sh        # --rank 8
-MODEL=qwen2.5-7b TASK=hard CFG=r2-u8 sbatch slurm/train_tinylora.sh   # --rank 2 --proj-dim 8
+# GRPO, seeds 0-2 as an array; RUN=<runs>/<family>/<model>/<adapter>/<cfg>, cfg sets the adapter size
+RUNS=outputs/runs/qwen2.5/qwen2.5-7b
+RUN=$RUNS/lora-grpo/r32 TASK=hard sbatch slurm/train.sh          # --rank 32
+RUN=$RUNS/loraxs-grpo/r8 TASK=hard sbatch slurm/train.sh         # --rank 8
+RUN=$RUNS/tinylora-grpo/r2-u8 TASK=hard sbatch slurm/train.sh    # --rank 2 --proj-dim 8
 
-# LlMBO on the same TinyLoRA space: CFG=r<rank>-u<u>-b<batch>[-t1]; needs the tinylora-grpo run with the same
+# LlMBO on the same TinyLoRA space: cfg=r<rank>-u<u>-b<batch>[-t1]; needs the tinylora-grpo run with the same
 # model/u/seed (its export fixes the SVD bases); default objective = greedy pass rate, -t1 = sampled at T=1
-MODEL=qwen2.5-7b TASK=hard CFG=r2-u8-b1-t1 sbatch slurm/train_turbo.sh
+RUN=$RUNS/tinylora-turbo/r2-u8-b1-t1 TASK=hard sbatch slurm/train.sh
 
 # the full grid: coverage table, then the missing sbatch lines (dry run; --go submits)
 uv run slurm/sweep.py status

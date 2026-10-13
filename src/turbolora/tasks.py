@@ -2,32 +2,13 @@
 
 import ast
 import re
-import signal
-from contextlib import contextmanager
-from typing import Iterator, Protocol
+from typing import Protocol
 
 from datasets import Dataset, concatenate_datasets, load_dataset
 from huggingface_hub import hf_hub_download
 from math_verify import parse, verify
-from math_verify.errors import TimeoutException
 
-
-@contextmanager
-def grading_deadline(seconds: float = 5) -> Iterator[None]:
-    """Re-firing SIGALRM around math-verify: its own one-shot alarm is lost when it lands inside a __del__ (exception ignored), leaving sympy unbounded."""
-
-    def raise_timeout(*_: object) -> None:
-        raise TimeoutException("grading timed out")
-
-    previous = signal.signal(signal.SIGALRM, raise_timeout)
-    signal.setitimer(signal.ITIMER_REAL, seconds, 1)
-    try:
-        yield
-    except TimeoutException:
-        pass
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+from turbolora.patches import grading_deadline
 
 
 def extract(completion: str) -> str | None:
@@ -47,7 +28,9 @@ def grade(prediction: str | None, reference: str) -> bool:
     with grading_deadline():
         return verify(
             parse(f"${sci.sub(r'\1\\times10^{\2}', reference)}$", parsing_timeout=None),
-            parse(f"${sci.sub(r'\1\\times10^{\2}', prediction)}$", parsing_timeout=None),
+            parse(
+                f"${sci.sub(r'\1\\times10^{\2}', prediction)}$", parsing_timeout=None
+            ),
             timeout_seconds=None,
         )
     return False
@@ -79,7 +62,11 @@ class SimpleRLZoo(Task):
 
     def __call__(self, split: str = "test") -> Dataset:
         # hub download (cache hit under HF_HUB_OFFLINE) instead of remote `data_files`, which never resolves offline
-        parquet = hf_hub_download("hkust-nlp/SimpleRL-Zoo-Data", f"{self.config}/{split}.parquet", repo_type="dataset")
+        parquet = hf_hub_download(
+            "hkust-nlp/SimpleRL-Zoo-Data",
+            f"{self.config}/{split}.parquet",
+            repo_type="dataset",
+        )
         ds = load_dataset("parquet", data_files=parquet, split="train")
         assert isinstance(ds, Dataset)
         ds = ds.map(
@@ -107,13 +94,28 @@ class GSM8K(Task):
 class Math(Task):
     """Full Hendrycks MATH (7500 train / 5000 test, all levels); the gold is the solution's last \\boxed{}."""
 
-    SUBJECTS = ["algebra", "counting_and_probability", "geometry", "intermediate_algebra", "number_theory", "prealgebra", "precalculus"]
+    SUBJECTS = [
+        "algebra",
+        "counting_and_probability",
+        "geometry",
+        "intermediate_algebra",
+        "number_theory",
+        "prealgebra",
+        "precalculus",
+    ]
 
     def __call__(self, split: str = "test") -> Dataset:
-        ds = concatenate_datasets([load_from_hf("EleutherAI/hendrycks_math", subject, split) for subject in self.SUBJECTS])
+        ds = concatenate_datasets(
+            [
+                load_from_hf("EleutherAI/hendrycks_math", subject, split)
+                for subject in self.SUBJECTS
+            ]
+        )
         ds = ds.rename_column("problem", "question")
         ds = ds.map(lambda r: {"answer": extract(r["solution"]) or ""})
-        return ds.select_columns(["question", "answer"]).filter(lambda r: bool(r["answer"]))
+        return ds.select_columns(["question", "answer"]).filter(
+            lambda r: bool(r["answer"])
+        )
 
 
 class Math500(Task):

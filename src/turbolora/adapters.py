@@ -51,14 +51,72 @@ class LoRA(Adapter):
         model.save_pretrained(out_dir)
 
 
-def svd_lora_layers(
-    model, rank: int, seed: int, bases: dict[str, Tensor] | None = None
-) -> tuple[nn.Module, list[tuple[str, LoraLayer, Tensor, Tensor, Tensor]]]:
-    """PEFT-wrap `model` and return each adapted module (name, layer) with the top-`rank` SVD (U, S, Vᵀ) of its frozen weight.
+class SVD_B(nn.Module):
+    """Stands in for PEFT's lora_B: weight = B0·R(v) for a frozen B0 = UΣ and a small trainable v, recomputed on every access.
 
-    `bases` (lora_A tensors of an exported run, by state_dict key) fixes Vᵀ to that run's, so the search space is
-    the same one it trained in: SVD signs differ between the cluster's solvers, and UΣ = W·V follows from Vᵀ alone
-    (up to signs; see `pin_signs` for runs whose U came from another solver than their Vᵀ).
+    Unsloth's fused kernels and vLLM weight sync only see lora_A/lora_B, so R cannot be a third module as in the official
+    LoRA-XS code. v is not registered here: it lives in the LoraLayer's `lora_v`, which PEFT checkpoints but the vLLM sync
+    (`.lora_A.`/`.lora_B.` keys only) never sees.
+    """
+
+    B0: Float[Tensor, "D r"]
+    v: nn.Parameter
+
+    def __init__(self, B0: Float[Tensor, "D r"], v: nn.Parameter, dtype: torch.dtype):
+        super().__init__()
+        self.B0, self.dtype = B0, dtype
+        object.__setattr__(self, "v", v)
+        self.out_features, self.in_features = B0.shape
+        # materialize into state_dict so Unsloth's vLLM sync and PEFT's save see a plain LoRA B
+        self.register_state_dict_post_hook(
+            lambda module, sd, prefix, _: sd.__setitem__(
+                prefix + "weight", module.weight.detach()
+            )
+        )
+
+    def rotation(self, v: Tensor) -> Float[Tensor, "r r"]: ...
+
+    @property
+    def weight(self) -> Float[Tensor, "D r"]:
+        return (self.B0 @ self.rotation(self.v)).to(self.dtype)
+
+    def forward(self, x: Float[Tensor, "... r"]) -> Float[Tensor, "... D"]:
+        return nn.functional.linear(x, self.weight)
+
+
+class LoRAXS_B(SVD_B):
+    """R = v ∈ ℝ^{r×r} itself."""
+
+    def rotation(self, v: Float[Tensor, "r r"]) -> Float[Tensor, "r r"]:
+        return v
+
+
+class TinyLoRA_B(SVD_B):
+    """R = Σᵢ vᵢPᵢ with fixed random Pᵢ and v ∈ ℝᵘ (possibly shared between modules)."""
+
+    P: Float[Tensor, "u r r"]
+
+    def __init__(
+        self,
+        B0: Float[Tensor, "D r"],
+        P: Float[Tensor, "u r r"],
+        v: nn.Parameter,
+        dtype: torch.dtype,
+    ):
+        super().__init__(B0, v, dtype)
+        self.P = P
+
+    def rotation(self, v: Float[Tensor, "u"]) -> Float[Tensor, "r r"]:
+        return einsum(v, self.P, "u, u r s -> r s")
+
+
+def svd_layers(
+    model, rank: int, seed: int, bases: dict[str, Tensor] | None = None
+) -> tuple[nn.Module, list[tuple[LoraLayer, Float[Tensor, "D r"]]]]:
+    """PEFT-wrap `model`, freeze each adapted module's lora_A to the top-`rank` Vᵀ of its weight, return (layer, B0 = UΣ).
+
+    `bases` (lora_A tensors of an exported run, by state_dict key) fixes Vᵀ to that run's, so a restart or BO works in the
+    space it trained in: SVD signs differ between the cluster's solvers, and UΣ = W·V follows from Vᵀ alone.
     """
     model = FastLanguageModel.get_peft_model(
         model,
@@ -69,67 +127,44 @@ def svd_lora_layers(
         use_gradient_checkpointing="unsloth",
         random_state=seed,
     )
-    layers = [(n, m) for n, m in model.named_modules() if isinstance(m, LoraLayer)]
-    svds = []
-    for name, layer in layers:
+    layers = []
+    for name, layer in model.named_modules():
+        if not isinstance(layer, LoraLayer):
+            continue
         W = layer.weight.float()
         if bases is not None:
             if f"{name}.lora_A.weight" not in bases:
-                raise KeyError(f"reference export has no lora_A for {name}: not an export of this adapter/model")
+                raise KeyError(
+                    f"reference export has no lora_A for {name}: not an export of this adapter/model"
+                )
             Vh = bases[f"{name}.lora_A.weight"].to(W).float()
             US = W @ Vh.T
             S = US.norm(dim=0)
-            svds.append((name, layer, US / S, S, Vh))
-            continue
-        U, S, Vh = torch.linalg.svd(W, full_matrices=False)
-        # clone: slices are views that would pin every module's full fp32 factors (~35 GB on a 7B)
-        svds.append((name, layer, U[:, :rank].clone(), S[:rank].clone(), Vh[:rank].clone()))
-    return model, svds
+            U = US / S
+        else:
+            U, S, Vh = torch.linalg.svd(W, full_matrices=False)
+            # clone: slices are views that would pin every module's full fp32 factors (~35 GB on a 7B)
+            U, S, Vh = U[:, :rank].clone(), S[:rank].clone(), Vh[:rank].clone()
+        lora_a = cast(nn.Linear, layer.lora_A["default"])
+        lora_a.weight.data.copy_(Vh)
+        lora_a.weight.requires_grad_(False)
+        layers.append((layer, U * S))
+    return model, layers
 
 
-def pin_signs(U: Tensor, lora_B: Tensor, R: Tensor) -> Tensor:
-    """Flip U's columns to the signs of a checkpoint's materialized lora_B = U'·Σ·R.
-
-    Requeues before 2026-09-07 took U from a fresh SVD but Vᵀ from the checkpoint, so such a run trained with
-    U' = U·D for a sign matrix D; resuming with W·V alone would flip those components back.
-    """
-    # Uᵀ·B·Rᵀ = D·Σ·(R·Rᵀ) has diagonal D·Σ·‖Rᵢ‖²: reads D without inverting an ill-conditioned R
-    signs = torch.sign(torch.diagonal(U.T @ lora_B.to(U) @ R.to(U).T))
-    return U * torch.where(signs == 0, 1.0, signs)
+class SVDAdapter(Adapter):
+    @staticmethod
+    def export(model, out_dir: str) -> None:
+        """PEFT save with the materialized lora_B, minus the `lora_v` entries vLLM's loader rejects."""
+        tensors = {k: t for k, t in model.state_dict().items() if ".lora_v" not in k}
+        model.save_pretrained(out_dir, state_dict=tensors)
 
 
-class LoRAXS_B(nn.Module):
-    """PEFT lora_B with a trainable R ∈ ℝ^{r×r} absorbed into it: weight = B0·R for a frozen B0, recomputed on every access.
-
-    Unsloth's fused kernels and vLLM weight sync only see lora_A/lora_B, so R cannot be a third module as in the
-    official LoRA-XS code. R is not registered here: it lives in the LoraLayer's `lora_v`, which PEFT checkpoints but
-    the vLLM sync (`.lora_A.`/`.lora_B.` keys only) never sees.
-    """
-
-    B0: Float[Tensor, "D r"]
-    R: nn.Parameter
-
-    def __init__(self, B0: Float[Tensor, "D r"], R: nn.Parameter, dtype: torch.dtype):
-        super().__init__()
-        self.B0, self.dtype = B0, dtype
-        object.__setattr__(self, "R", R)
-        self.out_features, self.in_features = B0.shape
-        # materialize into state_dict so Unsloth's vLLM sync and PEFT's save see a plain LoRA B
-        self.register_state_dict_post_hook(
-            lambda module, sd, prefix, _: sd.__setitem__(
-                prefix + "weight", module.weight.detach()
-            )
-        )
-
-    @property
-    def weight(self) -> Float[Tensor, "D r"]:
-        return (self.B0 @ self.R).to(self.dtype)
-
-    def forward(self, x: Float[Tensor, "... r"]) -> Float[Tensor, "... D"]:
-        return nn.functional.linear(x, self.weight)
+def n_trainable(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
-class LoRAXS(Adapter):
+class LoRAXS(SVDAdapter):
     """LoRA-XS (arXiv 2405.17604): W' = W + UΣRVᵀ with frozen truncated-SVD factors, only R ∈ ℝ^{r×r} per module trains.
 
     Reimplemented on PEFT LoRA via LoRAXS_B rather than reusing the official code (an old PEFT fork whose extra
@@ -137,68 +172,22 @@ class LoRAXS(Adapter):
     """
 
     @staticmethod
-    def attach(model, rank: int, seed: int, bases: dict[str, Tensor] | None = None, **kwargs) -> nn.Module:
-        model, svds = svd_lora_layers(model, rank, seed, bases)
-        for name, layer, U, S, Vh in svds:
-            lora_a = cast(nn.Linear, layer.lora_A["default"])
-            lora_a.weight.data.copy_(Vh)
-            lora_a.weight.requires_grad_(False)
-            if bases is not None and f"{name}.lora_v" in bases:
-                U = pin_signs(U, bases[f"{name}.lora_B.weight"], bases[f"{name}.lora_v"])
+    def attach(
+        model, rank: int, seed: int, bases: dict[str, Tensor] | None = None, **kwargs
+    ) -> nn.Module:
+        model, layers = svd_layers(model, rank, seed, bases)
+        for layer, B0 in layers:
+            R = nn.Parameter(torch.zeros(rank, rank, device=B0.device))
+            layer.lora_B["default"] = LoRAXS_B(B0, R, layer.weight.dtype)
             # trainable tensor goes under `lora_v` so PEFT checkpoints it for resume
-            R = nn.Parameter(torch.zeros(rank, rank, device=U.device))
-            layer.lora_B["default"] = LoRAXS_B(U * S, R, layer.weight.dtype)
             setattr(layer, "lora_v", nn.ParameterDict({"default": R}))
         print(
-            f"{len(svds)} LoRA-XS modules -> {sum(p.numel() for p in model.parameters() if p.requires_grad)} trainable parameters"
+            f"{len(layers)} LoRA-XS modules -> {n_trainable(model)} trainable parameters"
         )
         return model
 
-    @staticmethod
-    def export(model, out_dir: str) -> None:
-        """PEFT save with the materialized lora_B, minus the `lora_v` entries vLLM's loader rejects."""
-        tensors = {k: t for k, t in model.state_dict().items() if ".lora_v" not in k}
-        model.save_pretrained(out_dir, state_dict=tensors)
 
-
-class TinyLoRA_B(nn.Module):
-    """Stands in for PEFT's lora_B: weight = B0·Σᵢ vᵢPᵢ with frozen B0 (as in LoRAXS_B), fixed random Pᵢ and trainable v ∈ ℝᵘ (possibly shared).
-
-    Same plumbing as LoRAXS_B: v is unregistered here and lives in the LoraLayer's `lora_v`.
-    """
-
-    B0: Float[Tensor, "D r"]
-    P: Float[Tensor, "u r r"]
-    v: nn.Parameter
-
-    def __init__(
-        self,
-        B0: Float[Tensor, "D r"],
-        P: Float[Tensor, "u r r"],
-        v: nn.Parameter,
-        dtype: torch.dtype,
-    ):
-        super().__init__()
-        self.B0, self.P, self.dtype = B0, P, dtype
-        object.__setattr__(self, "v", v)
-        self.out_features, self.in_features = B0.shape
-        # materialize into state_dict so Unsloth's vLLM sync and PEFT's save see a plain LoRA B
-        self.register_state_dict_post_hook(
-            lambda module, sd, prefix, _: sd.__setitem__(
-                prefix + "weight", module.weight.detach()
-            )
-        )
-
-    @property
-    def weight(self) -> Float[Tensor, "D r"]:
-        R = einsum(self.v, self.P, "u, u r s -> r s")
-        return (self.B0 @ R).to(self.dtype)
-
-    def forward(self, x: Float[Tensor, "... r"]) -> Float[Tensor, "... D"]:
-        return nn.functional.linear(x, self.weight)
-
-
-class TinyLoRA(Adapter):
+class TinyLoRA(SVDAdapter):
     """TinyLoRA (arXiv 2602.04118): LoRA-XS with R = Σᵢ vᵢPᵢ, only v ∈ ℝᵘ trains, `tie` consecutive modules share a v.
 
     v starts at zero (ΔW = 0) and Pᵢ ~ N(0, 1) per module; the paper states neither.
@@ -206,40 +195,30 @@ class TinyLoRA(Adapter):
 
     @staticmethod
     def attach(
-        model, rank: int, seed: int, proj_dim: int = 1, tie: int = 1, bases: dict[str, Tensor] | None = None, **kwargs
+        model,
+        rank: int,
+        seed: int,
+        proj_dim: int = 1,
+        tie: int = 1,
+        bases: dict[str, Tensor] | None = None,
+        **kwargs,
     ) -> nn.Module:
-        model, svds = svd_lora_layers(model, rank, seed, bases)
+        model, layers = svd_layers(model, rank, seed, bases)
         generator = torch.Generator().manual_seed(seed)
-        device = svds[0][1].weight.device
-        tie = tie or len(svds)  # 0 = one global v
-        # one trainable v per `tie` consecutive modules
+        device = layers[0][0].weight.device
+        tie = tie or len(layers)  # 0 = one global v
         vs = [
             nn.Parameter(torch.zeros(proj_dim, device=device))
-            for _ in range(-(-len(svds) // tie))
+            for _ in range(-(-len(layers) // tie))
         ]
-        Ps = [torch.randn(proj_dim, rank, rank, generator=generator) for _ in svds]
-        for i, (name, layer, U, S, Vh) in enumerate(svds):
-            lora_a = cast(nn.Linear, layer.lora_A["default"])
-            lora_a.weight.data.copy_(Vh)
-            lora_a.weight.requires_grad_(False)
-            P = Ps[i].to(device)
-            if bases is not None and f"{name}.lora_B.weight" in bases:
-                if f"{name}.lora_v" not in bases:
-                    raise KeyError(f"bases has lora_B but no lora_v for {name}: pass the snapshot's or checkpoint's v to pin the signs")
-                R = torch.einsum("u,urs->rs", bases[f"{name}.lora_v"].to(P), P)
-                U = pin_signs(U, bases[f"{name}.lora_B.weight"], R)
+        Ps = [torch.randn(proj_dim, rank, rank, generator=generator) for _ in layers]
+        for i, (layer, B0) in enumerate(layers):
             layer.lora_B["default"] = TinyLoRA_B(
-                U * S, P, vs[i // tie], layer.weight.dtype
+                B0, Ps[i].to(device), vs[i // tie], layer.weight.dtype
             )
             # trainable tensor goes under `lora_v` so PEFT checkpoints it for resume
             setattr(layer, "lora_v", nn.ParameterDict({"default": vs[i // tie]}))
         print(
-            f"{len(svds)} TinyLoRA modules, u={proj_dim}, tie={tie} -> {sum(p.numel() for p in model.parameters() if p.requires_grad)} trainable parameters"
+            f"{len(layers)} TinyLoRA modules, u={proj_dim}, tie={tie} -> {n_trainable(model)} trainable parameters"
         )
         return model
-
-    @staticmethod
-    def export(model, out_dir: str) -> None:
-        """PEFT save with the materialized lora_B, minus the `lora_v` entries vLLM's loader rejects."""
-        tensors = {k: t for k, t in model.state_dict().items() if ".lora_v" not in k}
-        model.save_pretrained(out_dir, state_dict=tensors)

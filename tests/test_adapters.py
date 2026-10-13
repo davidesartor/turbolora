@@ -7,6 +7,7 @@ from peft import PeftModel
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from turbolora.adapters import LoRAXS, TinyLoRA
+from turbolora.lifecycle import pin_signs
 
 CONFIG = Qwen2Config(
     hidden_size=32,
@@ -72,3 +73,23 @@ def test_export_is_plain_lora_dir(adapter, tmp_path):
     assert isinstance(
         PeftModel.from_pretrained(Qwen2ForCausalLM(CONFIG), tmp_path), PeftModel
     )
+
+
+def test_restart_pins_flipped_svd_signs():
+    trained = attach(TinyLoRA, proj_dim=3, tie=1)
+    with torch.no_grad():
+        for p in trained.parameters():
+            if p.requires_grad:
+                p.normal_()
+    # checkpoint keys drop PEFT's adapter name
+    bases = {k.replace(".default", ""): t.detach().clone() for k, t in trained.state_dict().items() if ".lora_" in k}
+
+    restarted = attach(TinyLoRA, proj_dim=3, tie=1, bases=bases)
+    layer = restarted.base_model.model.model.layers[0].self_attn.q_proj.lora_B["default"]
+    layer.B0 = layer.B0 * torch.tensor([-1.0, 1.0])  # another card's SVD solver flipped one singular vector
+    restarted.load_state_dict({k: t for k, t in trained.state_dict().items() if "lora_v" in k}, strict=False)
+    pin_signs(restarted, bases)
+    for key, expected in bases.items():
+        if key.endswith(".lora_B.weight"):
+            live = restarted.state_dict()[key.replace(".lora_B.weight", ".lora_B.default.weight")]
+            assert torch.allclose(live, expected, atol=1e-5), key

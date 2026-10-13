@@ -1,7 +1,10 @@
+import resource
+
 import pytest
 
 from turbolora.models import MODELS
 
+from turbolora.patches import grading_deadline
 from turbolora.tasks import TASKS, extract, grade, reward
 
 
@@ -169,3 +172,12 @@ def test_math500_is_math_test_subset():
     m500 = TASKS["math500"]("test")
     assert all(q in gold and grade(gold[q], a) for q, a in zip(m500["question"], m500["answer"]))
     assert not set(m500["question"]) & set(TASKS["math"]("train")["question"])
+
+
+def test_grading_deadline_caps_memory():
+    """A runaway allocation inside the deadline fails and is swallowed; the limit is back afterwards."""
+    limits = resource.getrlimit(resource.RLIMIT_AS)
+    with grading_deadline():
+        bytearray(1 << 36)
+        pytest.fail("a 64 GB allocation went through")
+    assert resource.getrlimit(resource.RLIMIT_AS) == limits
