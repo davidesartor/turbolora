@@ -35,7 +35,7 @@ EXTRA_TASKS = {
     for m in ("qwen2.5-1.5b", "qwen2.5-1.5b-math", "qwen2.5-7b", "qwen2.5-7b-math")
 }
 DEEP_SEEDS, DEEP_US, DEEP_B4_US = 8, (1, 2, 4, 8), (1, 2, 4)
-# tinylora-grpo r2-u{1,2,4,8} and their noisy turbo b1-t1 twins (2026-10-01, u8 since 2026-10-07) get seeds 0-7, b4-t1 (2026-09-15) only u{1,2,4}; the rest 0-2
+# tinylora-grpo r2-u{1,2,4,8} and their turbo b1 twins, noisy (2026-10-01, u8 since 2026-10-07) and greedy (2026-11-20), get seeds 0-7, b4-t1 (2026-09-15) only u{1,2,4}; the rest 0-2
 CARDS_40G = "a40|l40s|a100-40g|a100-80g|h100|h200"  # 7B GRPO and turbo (turbo on an L4 takes ~18 min/trial)
 CARDS_24G = "l4|" + CARDS_40G
 CARDS_16G = (
@@ -59,7 +59,6 @@ def cells(us: tuple[int, ...], tag: str = "") -> list[tuple[str, str, int]]:
     A `tag` (a non-default train set) names TinyLoRA-only cells `<cfg>-<tag>`.
     """
     turbo_us = tuple(u for u in us if u <= TURBO_MAX_U)
-    turbo = [f"r2-u{u}-b{b}{tag}" for u in turbo_us for b in (1, 4)]
     deep = lambda u: DEEP_SEEDS if u in DEEP_US else 3
     return (
         []
@@ -77,7 +76,11 @@ def cells(us: tuple[int, ...], tag: str = "") -> list[tuple[str, str, int]]:
             for u in turbo_us
         ]
         + [("tinylora-turbo", f"r2-u{u}-b1-t1{tag}", deep(u)) for u in turbo_us]
-        + [("tinylora-turbo", cfg, 3) for cfg in turbo]
+        + [
+            ("tinylora-turbo", f"r2-u{u}-b{b}{tag}", deep(u) if b == 1 else 3)
+            for u in turbo_us
+            for b in (1, 4)
+        ]
     )
 
 
