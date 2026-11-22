@@ -39,6 +39,7 @@ from common import (
     label_of,
     logo_tex,
     mean_se,
+    on_shared_seeds,
     paired,
     pooled,
 )
@@ -94,6 +95,8 @@ U_WORDS = dict(
 )
 GAP_TINT = 28  # % colour at full saturation in the gap tables
 GAP_SATURATION = 2.0  # pt: paired gap at which the tint saturates
+SOBOL_U = [1, 2, 4, 8]  # sizes of the random-search baseline
+SOBOL_BLOCKS = [*TABLE_BLOCKS, SMALL, INSTRUCTS]  # row blocks of its table
 RESPONSIVE_GAIN = (
     3.0  # pt: TinyLoRA "moves" a model if GRPO gains this much over base at u <= 4
 )
@@ -460,7 +463,7 @@ def delta_with_se(a: list[float], b: list[float]) -> str:
 def macros(baselines: dict, cells: dict, mem: dict, design: dict) -> dict[str, str]:
     """Numbers quoted in the text, as \\newcommand names without the backslash; every per-cell number is per u and task group."""
     out = {}
-    objectives = {"bo": "Tone", "bo-greedy": "Greedy", "grpo": "Grpo"}
+    objectives = {"bo": "Tone", "bo-greedy": "Greedy", "grpo": "Grpo", "sobol": "Sobol"}
     metric_names = {4: "Mean", 1: "Greedy"}
     trainings = {"": "", "-math": "MathTrain"}
     out["nRuns"] = str(
@@ -583,7 +586,18 @@ def macros(baselines: dict, cells: dict, mem: dict, design: dict) -> dict[str, s
             for g, group in TASK_MACROS.items():
                 if diffs := paired(cells, "bo-greedy", "bo", 1, [u], [model], g):
                     out[f"objective{MODELS[model][3]}U{U_WORDS[u]}{group}"] = signed(diffs)
-    pool_methods = {"bo": "Tone", "bo-greedy": "Greedy", "bo-b4": "BFourTone"}
+    pool_methods = {"bo": "Tone", "bo-greedy": "Greedy", "bo-b4": "BFourTone", "sobol": "Sobol"}
+    # LlMBO − random search in the same box, seed for seed: \\overSobolMeanQwenUTwoGsm, pooled \\overSobolMeanUTwoGsmBase
+    sobol_pools = {"": LARGE, "Base": BASES, "MathVariants": MATHS, "Small": SMALL}
+    for k, metric in metric_names.items():
+        for u in SOBOL_U:
+            for g, group in TASK_MACROS.items():
+                for model in MODELS:
+                    if diffs := paired(cells, "bo", "sobol", k, [u], [model], g):
+                        out[f"overSobol{metric}{MODELS[model][3]}U{U_WORDS[u]}{group}"] = with_se(diffs)
+                for suffix, group_models in sobol_pools.items():
+                    if diffs := paired(cells, "bo", "sobol", k, [u], group_models, g):
+                        out[f"overSobol{metric}U{U_WORDS[u]}{group}{suffix}"] = with_se(diffs)
     for suffix, (tag, group_models) in pools.items():
         for k, metric in metric_names.items():
             for m, obj in pool_methods.items():
@@ -716,8 +730,12 @@ def main(baselines: dict, cells: dict) -> None:
         "tab_ablations": ablation_table(cells, {"7-8B models": LARGE, "1.5B models": SMALL}),
         "tab_headline": headline_table(cells, TABLE_BLOCKS),
         "tab_objective": metric_table(
-            baselines, cells, [m for block in [*TABLE_BLOCKS, SMALL] for m in block], 1, [u for u in U_ALL if u not in LARGE_U],
+            baselines, on_shared_seeds(cells, "bo-greedy", "bo"), [m for block in [*TABLE_BLOCKS, SMALL] for m in block], 1, [u for u in U_ALL if u not in LARGE_U],
             block_starts=(TABLE_BLOCKS[1][0], SMALL[0]), pair=("bo-greedy", "bo"), names=("avg@4", "greedy"),
+        ),
+        "tab_sobol": metric_table(
+            baselines, on_shared_seeds(cells, "bo", "sobol"), [m for block in SOBOL_BLOCKS for m in block], 4, SOBOL_U,
+            block_starts=tuple(block[0] for block in SOBOL_BLOCKS[1:]), pair=("bo", "sobol"), names=("Sobol", "LlMBO"),
         ),
     }
     mid_u = [u for u in U_ALL if u not in LARGE_U]

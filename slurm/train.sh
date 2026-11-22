@@ -16,7 +16,7 @@
 
 source "${SLURM_SUBMIT_DIR:?}/slurm/env.sh"
 
-declare -A TRAINER=([lora-grpo]=train_lora [loraxs-grpo]=train_loraxs [tinylora-grpo]=train_tinylora [tinylora-turbo]=train_turbolora)
+declare -A TRAINER=([lora-grpo]=train_lora [loraxs-grpo]=train_loraxs [tinylora-grpo]=train_tinylora [tinylora-turbo]=train_turbolora [tinylora-sobol]=train_sobol)
 read -r MODEL ADAPTER CFG <<< "$(awk -F/ '{print $(NF-2), $(NF-1), $NF}' <<< "${RUN:?}")"
 [[ $CFG =~ ^r([0-9]+)(-u([0-9]+))?(-b([0-9]+))?(-t1)? ]] || { echo "bad cfg $CFG" >&2; exit 1; }
 size=(--rank "${BASH_REMATCH[1]}" ${BASH_REMATCH[3]:+--proj-dim ${BASH_REMATCH[3]}} ${BASH_REMATCH[5]:+--batch ${BASH_REMATCH[5]}} ${BASH_REMATCH[6]:+--no-greedy})

@@ -1,6 +1,7 @@
 """BO training of TinyLoRA: θ = every v concatenated (one global v unless --untie), each trial scored by the logit vLLM pass rate on a random train subset (greedy by default)."""
 
 import argparse
+import json
 import math
 import re
 import shutil
@@ -261,12 +262,14 @@ def run(
     def on_snapshot(step: int, current: dict) -> None:
         """Snapshot+eval the GP's current pick at GP-guided trial 1, 2, 4, ...; an unchanged pick just copies the previous snapshot."""
         last = step == args.n_evals
-        # a finish-only resume owes nothing when the last snapshot already carries its eval@4
+        # a finish-only resume owes nothing when the last snapshot already carries its full eval@4 (a timeout can cut it short)
+        final_summary = (
+            out / "snapshots" / f"step-{step:06d}" / "eval@4" / "summary.json"
+        )
         if (
             last
-            and (
-                out / "snapshots" / f"step-{step:06d}" / "eval@4" / "summary.json"
-            ).is_file()
+            and final_summary.is_file()
+            and set(grpo.EVAL_TASKS) <= set(json.loads(final_summary.read_text()))
         ):
             return
         if last_snapshot.get("theta") == current["theta"] and not last:

@@ -33,6 +33,37 @@ slice_hours() {
     echo "$gap"
 }
 
+# Sobol baseline, outside sweep.py's grid: resubmit seeds SOBOL_SEEDS of every existing cfg dir whose run.json lacks "steps" (final_adapter is rewritten every slice) and
+# have no live job (a running task's comment is its seed dir, a pending one's is the cfg dir plus the array index)
+SOBOL_SEEDS=${SOBOL_SEEDS:-0 1 2}
+sobol_submit() {
+    local live d s seeds task gpus
+    live=$(squeue -u "$USER" -h -r -n tinylora-sobol -o "%k %K") || { echo "WARN squeue failed; skipping sobol"; return 0; }
+    live=$(awk '{print ($1 ~ /seed[0-9]+$/) ? $1 : $1 "/seed" $2}' <<< "$live")
+    for d in outputs/runs/*/*/tinylora-sobol/*/; do
+        d=${d%/} seeds=
+        for s in $SOBOL_SEEDS; do
+            grep -qs '"steps"' "$d/seed$s/run.json" && continue
+            grep -qxF "$d/seed$s" <<< "$live" || seeds+=",$s"
+        done
+        [ -n "$seeds" ] || continue
+        # BO-style runs keep no training state, so 7-8B fits a 24 GB L4 and 1.5B a 16 GB A16
+        gpus="l4|a40|l40s|a100-40g|a100-80g|h100|h200"; task=hard; [[ $d == *1.5b* ]] && { task=easy; gpus="a16|$gpus"; }
+        echo "RUN=$d TASK=$task sbatch -J tinylora-sobol -a ${seeds#,} -t $JOB_TIME ${EXCLUDE:+-x $EXCLUDE}"
+        sbatch --export=ALL,RUN="$d",TASK="$task" -J tinylora-sobol -a "${seeds#,}" -t "$JOB_TIME" --comment="$d" \
+            -p gpu-highvram,gpu-preempt-highvram,gpu,gpu-preempt --constraint="$gpus" \
+            ${EXCLUDE:+-x "$EXCLUDE"} slurm/train.sh
+    done
+}
+
+sobol_missing() {
+    local d s n=0
+    for d in outputs/runs/*/*/tinylora-sobol/*; do
+        for s in $SOBOL_SEEDS; do grep -qs '"steps"' "$d/seed$s/run.json" || n=$((n + 1)); done
+    done
+    echo "$n"
+}
+
 while :; do
     echo "== $(date -u +%FT%TZ)"
     # exclude a node only once >=2 of my jobs died there in 24 h with a GPU fault at the end of their log; one-offs are transient
@@ -50,11 +81,15 @@ while :; do
     if ! summary=$("$UV" run slurm/sweep.py status); then
         echo "WARN sweep.py status failed; skipping this pass"
     elif [ -z "$(echo "$summary" | tail -1 | sed 's/done=[0-9]*//' | tr -d ' ')" ]; then
-        echo "training grid complete"; exit 0
+        sobol_submit | tee -a "$submits"
+        left=$(sobol_missing)
+        [ "$left" -eq 0 ] && { echo "training grid and sobol complete"; exit 0; }
+        echo "training grid complete; $left sobol seeds left"
     else
+        sobol_submit | tee -a "$submits"
         "$UV" run slurm/sweep.py submit --go --time "$JOB_TIME" | tee -a "$submits"
         # a pending seed submitted under a shorter slice than we can now afford would idle until the window: stretch it
-        squeue -u "$USER" -h -t PENDING -n lora-grpo,loraxs-grpo,tinylora-grpo,tinylora-turbo,train_tinylora,train_turbo,train_lora,train_loraxs -o "%i %l" |
+        squeue -u "$USER" -h -t PENDING -n lora-grpo,loraxs-grpo,tinylora-grpo,tinylora-turbo,tinylora-sobol,train_tinylora,train_turbo,train_lora,train_loraxs -o "%i %l" |
             awk -v want="$JOB_TIME" '$2 != want && $2 !~ /-/ {print $1}' |
             while read -r j; do scontrol update JobId="$j" TimeLimit="$JOB_TIME" 2>/dev/null || true; done
         # a seed relaunched many times is failing in minutes, not training: flag it, the log line names the cfg and seed

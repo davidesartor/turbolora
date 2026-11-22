@@ -43,6 +43,7 @@ src/turbolora/
   turbo.py            TuRBO-1 trust-region search on bo.py's GP, trial log, posterior-mean pick
   train_bo.py         BO objective: pass rate of a TinyLoRA θ on a random train subset, scored with vLLM
   train_turbolora.py  LlMBO entry point
+  train_sobol.py      random-search baseline: Sobol points on the same budget, keeping the best measured θ
   eval.py             vLLM eval of a base model or trained adapter (greedy, or --samples K at T=1)
   lifecycle.py        run-dir bookkeeping: preemption, checkpoint resume, run.json stamps, SVD bases of a restart
   patches.py          workarounds for Unsloth / vLLM / math-verify quirks, kept out of the core modules
@@ -83,6 +84,8 @@ RUN=$RUNS/tinylora-grpo/r2-u8 TASK=hard sbatch slurm/train.sh    # --rank 2 --pr
 # LlMBO on the same TinyLoRA space: cfg=r<rank>-u<u>-b<batch>[-t1]; needs the tinylora-grpo run with the same
 # model/u/seed (its export fixes the SVD bases); default objective = greedy pass rate, -t1 = sampled at T=1
 RUN=$RUNS/tinylora-turbo/r2-u8-b1-t1 TASK=hard sbatch slurm/train.sh
+# random-search baseline (not in sweep.py's grid): same cfg, box, objective and initial design, Sobol points instead of GP proposals
+RUN=$RUNS/tinylora-sobol/r2-u8-b1-t1 TASK=hard sbatch slurm/train.sh
 
 # the full grid: coverage table, then the missing sbatch lines (dry run; --go submits)
 uv run slurm/sweep.py status

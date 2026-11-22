@@ -96,7 +96,12 @@ CFG_METHOD = {  # adapter dir -> cfg regex (size, batch, t1, math)
     "loraxs-grpo": r"r(?P<size>\d+)",
     "tinylora-grpo": r"r2-u(?P<size>\d+)(?P<math>-math)?",
     "tinylora-turbo": r"r2-u(?P<size>\d+)-b(?P<batch>\d)(?P<t1>-t1)?(?P<math>-math)?",
+    "tinylora-sobol": r"r2-u(?P<size>\d+)-b(?P<batch>\d)(?P<t1>-t1)?(?P<math>-math)?",
 }
+SEARCH = {
+    "tinylora-turbo": "bo",
+    "tinylora-sobol": "sobol",
+}  # adapter dir -> method stem of the black-box searches
 LABELS = {
     "lora": "LoRA",
     "loraxs": "LoRA-XS",
@@ -186,7 +191,9 @@ def method_of(adapter: str, match: re.Match) -> str:
     )
     if name is None:
         name = (
-            "bo" + ("" if g["t1"] else "-greedy") + ("-b4" if g["batch"] == "4" else "")
+            SEARCH[adapter]
+            + ("" if g["t1"] else "-greedy")
+            + ("-b4" if g["batch"] == "4" else "")
         )
     return name + ("-math" if g.get("math") else "")
 
@@ -470,6 +477,21 @@ def paired(
                 if left[s] is not None and right[s] is not None
             ]
     return diffs
+
+
+def on_shared_seeds(cells: dict, a: str, b: str) -> dict:
+    """cells of methods a and b cut to the seeds both have per (model, u), so their means and paired gap average the same runs."""
+    shared = defaultdict(lambda: defaultdict(dict))
+    for model in list(cells):
+        for u in cells[model][a].keys() & cells[model][b].keys():
+            seeds = {r["seed"] for r in cells[model][a][u]} & {
+                r["seed"] for r in cells[model][b][u]
+            }
+            for method in (a, b):
+                shared[model][method][u] = [
+                    r for r in cells[model][method][u] if r["seed"] in seeds
+                ]
+    return shared
 
 
 def u_colorbar(fig: plt.Figure, rect: list[float], fontsize: float = 6) -> None:
