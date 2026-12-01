@@ -4,6 +4,7 @@ import budget
 import gap
 import headline
 import obsmodel
+import picks
 import scaling
 import scatter
 import shift
@@ -14,7 +15,7 @@ from common import load_data
 
 if __name__ == "__main__":
     data = load_data()
-    scripts = (tables, headline, scaling, scatter, gap, shift, budget, zero_rule)
+    scripts = (tables, headline, scaling, scatter, gap, shift, budget, picks, zero_rule)
     for script in (bar := tqdm(scripts, desc="figures", unit="script")):
         bar.set_postfix_str(script.__name__)
         script.main(*data)

@@ -39,6 +39,7 @@
 \input{results/numbers.tex}
 \input{results/numbers_snr.tex}
 \input{results/numbers_zero_rule.tex}
+\input{results/numbers_picks.tex}
 
 \newcommand{\mcN}{\mathcal{N}}
 \newcommand{\mcD}{\mathcal{D}}
@@ -276,7 +277,7 @@ Three consecutive successes doubles $L$, $\lceil \max(4, D)/b \rceil$ consecutiv
 However, \citet{eriksson2019turbo} was developed for noiseless simulators, and in our noisy setting the value of the most recent observation is insufficient for determining success or failure.
 We therefore instead define a success to be a batch whose posterior mean improves on the posterior mean of previously evaluated design points.
 We also use  the trust-region side $L$ in the lognormal prior such that it matches the region that the GP models. 
-\llmbo{} returns the evaluated trial of highest posterior mean under a GP fit to every trial, across all restarts, unless that GP gives it a posterior probability below $\tau$ of beating $\theta = 0$: then it returns $\theta = 0$, the base model. The noise of a pass-rate estimate can exceed the gain at stake, and this rule keeps the search from returning noise it has fitted (Appendix~\ref{app:instruct-snr}); it needs no further evaluation. We set $\tau = \zeroRuleNoisyTau{}$ when training on the pass rate at $T = 1$; on greedy accuracy the picks need no such guard and \llmbo{} returns its incumbent (Appendix~\ref{app:zero-rule}).
+\llmbo{} returns the evaluated trial of highest posterior mean under a GP fit to every trial, across all restarts, unless that GP gives it a posterior probability below $\tau$ of beating $\theta = 0$: then it returns $\theta = 0$, the base model. The noise of a pass-rate estimate can exceed the gain at stake, and this rule keeps the search from returning noise it has fitted (Appendix~\ref{app:instruct-snr}); it needs no further evaluation. We set $\tau = \zeroRuleNoisyTau{}$ when training on the pass rate at $T = 1$; on greedy accuracy the picks need no such guard and \llmbo{} returns its incumbent (Appendix~\ref{app:zero-rule}). In \pickGpShare{}\% of our \pickRuns{} runs at $b = 1$ the pick is a GP-guided trial, in \pickDesignShare{}\% a point of the initial or a restart design, and in \pickZeroShare{}\% $\theta = 0$.
 
 Finally, we must define our search space over $\theta$ values. 
 We do this by considering the effective search space of a policy gradient method, which only a neighborhood of $\theta = 0$ in its budget.
