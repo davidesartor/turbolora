@@ -24,6 +24,9 @@ BASE = Path(
 )  # base evals re-graded at the 1024-token training budget (tmp/tools/truncate_base.py)
 PAPER = Path(__file__).parents[1]
 CACHE = PAPER / "results-cache.json"
+PBEAT = PAPER / "results-pbeat.json"  # P(pick beats θ = 0) per LlMBO snapshot, from pbeat.py
+TAU_GRID = [0.0] + [round(0.5 + 0.05 * i, 2) for i in range(10)] + [0.99]  # 0 = no rule
+TAU, TAU_SCORES = {}, {}  # objective -> tuned τ, and the tuning score per τ; set by load()
 OUT = PAPER / "results"
 LOGO_DIR = PAPER / "logos"
 LOGOS = {
@@ -371,12 +374,100 @@ def load() -> tuple[dict, dict]:
         if record:
             record = int_keys(json.loads(json.dumps(record)))
             record["seed"] = int(seed_dir.name[4:])
+            record["dir"] = key
             cells[model][method][size].append(record)
     # atomic swap: the scripts may run in parallel
     partial = CACHE.with_suffix(f".{os.getpid()}.tmp")
     partial.write_text(json.dumps(fresh))
     partial.replace(CACHE)
+    apply_zero_rule(baselines, cells)
     return baselines, cells
+
+
+# ---------------------------------------------------------------- θ = 0 rule
+
+
+def is_search(method: str) -> bool:
+    return method.startswith("bo")
+
+
+def objective_of(method: str) -> str:
+    """The LlMBO objective a search method trains on: "bo" (pass rate at T = 1) or "bo-greedy"."""
+    return "bo-greedy" if method.startswith("bo-greedy") else "bo"
+
+
+def final_pbeat(record: dict) -> float | None:
+    return record["pbeat"][max(record["pbeat"])] if record.get("pbeat") else None
+
+
+def tune_tau(baselines: dict, cells: dict, objective: str) -> tuple[float, dict]:
+    """τ on TAU_GRID maximizing LlMBO's mean gain over the base (GSM8K and MATH-500, its own metric) on the non-Instruct models at u ≤ 4, b = 1."""
+    k = OBJECTIVE_METRIC[objective]
+    runs = [
+        (final_pbeat(r), np.mean([value(r, k, b) - base_value(baselines, m, k, b) for b in PRIMARY]))
+        for m in LARGE + SMALL
+        for u in LOW_U
+        for r in cells[m][objective].get(u, [])
+        if final_pbeat(r) is not None
+    ]
+    score = {tau: float(np.mean([g if p >= tau else 0.0 for p, g in runs])) for tau in TAU_GRID}
+    return max(TAU_GRID, key=lambda tau: (round(score[tau], 6), -tau)), score
+
+
+def apply_zero_rule(baselines: dict, cells: dict) -> None:
+    """LlMBO returns θ = 0 (the base model) at every snapshot where its GP gives the pick P(beats θ = 0) < τ; raw values kept under "raw"."""
+    pbeat = json.loads(PBEAT.read_text()) if PBEAT.is_file() else {}
+    for model in cells:
+        for method in cells[model]:
+            if not is_search(method):
+                continue
+            for records in cells[model][method].values():
+                for r in records:
+                    if r["dir"] in pbeat:
+                        r["pbeat"] = {int(s): p for s, p in pbeat[r["dir"]]["p"].items()}
+    for objective in ("bo", "bo-greedy"):
+        TAU[objective], TAU_SCORES[objective] = tune_tau(baselines, cells, objective)
+    missing = 0
+    for model in cells:
+        base, task_of = baselines[model], {}
+        for method in cells[model]:
+            if not is_search(method):
+                continue
+            tau = TAU[objective_of(method)]
+            for records in cells[model][method].values():
+                for r in records:
+                    r["raw"] = {f: r[f] for f in ("bench", "acc", "train", "curve", "search")}
+                    if not r.get("pbeat"):
+                        missing += 1
+                        r["reverted"] = False
+                        continue
+                    r["reverted"] = final_pbeat(r) < tau
+                    task = r["run"]["task"]
+                    if r["reverted"]:
+                        r["bench"], r["acc"] = base["bench"], base["acc"]
+                        r["train"] = {k: base["train"][k][task] for k in (1, 4) if task in base["train"][k]}
+                        if r["search"]:
+                            r["search"] = dict(r["search"], pick=r["search"]["baseline"])
+                    r["curve"] = {
+                        k: {
+                            s: (n, base["bench"][k] if r["pbeat"].get(s, 1.0) < tau else a)
+                            for s, (n, a) in c.items()
+                        }
+                        for k, c in r["curve"].items()
+                    }
+    if missing:
+        print(f"θ = 0 rule: {missing} LlMBO runs have no P(beat) yet (rerun pbeat.py); left as run")
+
+
+def without_zero_rule(cells: dict) -> dict:
+    """cells with every LlMBO record back to its values as run."""
+    raw = defaultdict(lambda: defaultdict(dict))
+    for model in cells:
+        for method, by_u in cells[model].items():
+            raw[model][method] = {
+                u: [dict(r, **r["raw"]) if "raw" in r else r for r in records] for u, records in by_u.items()
+            }
+    return raw
 
 
 def load_data() -> tuple[dict, dict]:

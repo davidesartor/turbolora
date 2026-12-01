@@ -38,6 +38,7 @@
 \setlength{\abovecaptionskip}{4pt}\setlength{\belowcaptionskip}{0pt}
 \input{results/numbers.tex}
 \input{results/numbers_snr.tex}
+\input{results/numbers_zero_rule.tex}
 
 \newcommand{\mcN}{\mathcal{N}}
 \newcommand{\mcD}{\mathcal{D}}
@@ -275,6 +276,7 @@ Three consecutive successes doubles $L$, $\lceil \max(4, D)/b \rceil$ consecutiv
 However, \citet{eriksson2019turbo} was developed for noiseless simulators, and in our noisy setting the value of the most recent observation is insufficient for determining success or failure.
 We therefore instead define a success to be a batch whose posterior mean improves on the posterior mean of previously evaluated design points.
 We also use  the trust-region side $L$ in the lognormal prior such that it matches the region that the GP models. 
+\llmbo{} returns the evaluated trial of highest posterior mean under a GP fit to every trial, across all restarts, unless that GP gives it a posterior probability below $\tau$ of beating $\theta = 0$: then it returns $\theta = 0$, the base model. The noise of a pass-rate estimate can exceed the gain at stake, and this rule keeps the search from returning noise it has fitted (Appendix~\ref{app:instruct-snr}); it needs no further evaluation. We set $\tau = \zeroRuleNoisyTau{}$ when training on the pass rate at $T = 1$; on greedy accuracy the picks need no such guard and \llmbo{} returns its incumbent (Appendix~\ref{app:zero-rule}).
 
 Finally, we must define our search space over $\theta$ values. 
 We do this by considering the effective search space of a policy gradient method, which only a neighborhood of $\theta = 0$ in its budget.
@@ -598,13 +600,35 @@ Under GRPO, avg@4 on GSM8K and MATH-500 moves by at most \grpoBestInstruct{} poi
 Picking the best of a few hundred noisy evaluations is optimistic by construction (the winner's curse), and the GP removes only part of that bias. Its posterior believes the returned adapter improves the training pass rate in every row of Table~\ref{tab:snr}, by \snrBelievedInstUOne{} points on Qwen2.5-7B-Instruct at $u = 1$, rising to \snrBelievedInstUFour{} at $u = 4$ (\snrBelievedInstSmallUOne{} to \snrBelievedInstSmallUFour{} on Qwen2.5-1.5B-Instruct). On held-out MATH-500, the in-distribution benchmark of every training set, the same runs lose accuracy instead. The optimism grows with $u$: more dimensions hold more noise to fit, and the returned adapter moves further from the origin, from \snrThetaInstUOne{} of the box half-width at $u = 1$ to \snrThetaInstUFour{} at $u = 4$ on Qwen2.5-7B-Instruct, as held-out accuracy falls. The GP is not miscalibrated in general: on Qwen2.5-7B, whose pass rate TinyLoRA does move, its believed gains (\snrBelievedQwenUOne{} to \snrBelievedQwenUFour{} points at $u = 1, 4$) track the held-out gains of the same runs. The failure is specific to a regime where the true gain is below what the evaluation budget can resolve.
 
 \paragraph{Gradient descent is biased towards $\theta = 0$; BO is not.}
-GRPO starts at $\theta = 0$ and moves only as far as its gradient consistently pushes it. With Adam, a coordinate whose gradient keeps its sign moves about $\eta$ per step, up to $\eta S = R$ after $S$ steps, which is how we set the search box (Section~\ref{sec:method}). A gradient that is pure noise instead gives updates of random sign, correlated only over the momentum horizon, and for $\beta_1 = 0.9$ these add up to a random walk of about $\eta\sqrt{S}$, a fraction $1/\sqrt{S} \approx 0.05$ of the box after $S \approx 400$ steps. Without signal, GRPO thus stays close to the base model, as if under a prior concentrated at $\theta = 0$ with width shrinking as $1/\sqrt{S}$, and its held-out accuracy barely moves. \llmbo{} has no such prior: its Sobol designs and trust-region restarts cover the box uniformly, its GP has a constant prior mean, and $\theta = 0$ competes with every other evaluated point on equal terms, so on a flat objective the pick lands wherever the noise peaks. Where there is a gain to find, as on the models of Appendix~\ref{app:results}, this freedom is what lets \llmbo{} find it within the budget. Where there is none, it costs a fraction of a point.
-
-\paragraph{Remedies.}
-The bias is cheap to add to \llmbo{}: return $\theta = 0$ unless the posterior probability that the pick beats it is high, re-evaluate the final candidates against fresh $\theta = 0$ replicates before committing, or place a GP prior mean or a trust-region schedule that favors the origin. Each trades a little of the search's reach for safety on models with no headroom.
+GRPO starts at $\theta = 0$ and moves only as far as its gradient consistently pushes it. With Adam, a coordinate whose gradient keeps its sign moves about $\eta$ per step, up to $\eta S = R$ after $S$ steps, which is how we set the search box (Section~\ref{sec:method}). A gradient that is pure noise instead gives updates of random sign, correlated only over the momentum horizon, and for $\beta_1 = 0.9$ these add up to a random walk of about $\eta\sqrt{S}$, a fraction $1/\sqrt{S} \approx 0.05$ of the box after $S \approx 400$ steps. Without signal, GRPO thus stays close to the base model, as if under a prior concentrated at $\theta = 0$ with width shrinking as $1/\sqrt{S}$, and its held-out accuracy barely moves. \llmbo{}'s search has no such prior: its Sobol designs and trust-region restarts cover the box uniformly, its GP has a constant prior mean, and $\theta = 0$ competes with every other evaluated point on equal terms, so on a flat objective its best trial lies wherever the noise peaks. Where there is a gain to find, as on the models of Appendix~\ref{app:results}, this freedom is what lets \llmbo{} find it within the budget. Where there is none, it costs a fraction of a point. On the pass rate at $T = 1$, the $\theta = 0$ rule of Section~\ref{sec:method} supplies the missing bias without curbing the search (Appendix~\ref{app:zero-rule}).
 
 \FloatBarrier
 \clearpage
+\section{The $\theta = 0$ rule}
+\label{app:zero-rule}
+\llmbo{} returns $\theta = 0$ instead of its incumbent when the GP fit to every trial gives the incumbent a posterior probability below $\tau$ of beating $\theta = 0$ (Section~\ref{sec:method}). The probability comes from the GP that already selects the incumbent, at the end of the search and at every snapshot, so the rule costs no evaluation; a run returned to $\theta = 0$ is scored with the base model's evaluation.
+
+We choose $\tau$ per training objective on the non-Instruct models at $u \le 4$, maximizing \llmbo{}'s mean gain over the base model on GSM8K and MATH-500 (Table~\ref{tab:zero-rule-tau}). On the pass rate at $T = 1$ the rule raises this gain from $\zeroRuleNoisyGainNoRule{}$ points to $\zeroRuleNoisyGainRule{}$ at $\tau = \zeroRuleNoisyTau{}$. On greedy accuracy no $\tau$ raises it above $\zeroRuleGreedyGainNoRule{}$ points: the greedy search's picks hold up on held-out problems as they are, so there \llmbo{} returns its incumbent.
+
+Table~\ref{tab:zero-rule} shows the rule per model on the pass rate at $T = 1$. It acts where the search has least to find: at $u = 1$ it returns $\theta = 0$ in \zeroRuleNoisyLargeUOneReverted{}\% of the 7-8B runs and \zeroRuleNoisySmallUOneReverted{}\% of the 1.5B runs, and lifts the paired gap to GRPO on GSM8K from \zeroRuleNoisyLargeUOneGsmNoRule{} to \zeroRuleNoisyLargeUOneGsmRule{} points on the 7-8B models and from \zeroRuleNoisySmallUOneGsmNoRule{} to \zeroRuleNoisySmallUOneGsmRule{} on the 1.5B models. At $u = 8$ it returns $\theta = 0$ in at most \zeroRuleNoisyLargeUEightReverted{}\% of the runs and leaves the gap level or higher.
+
+\begin{table}[!htbp]
+\centering
+\caption{Choosing $\tau$. Per threshold $\tau$ (rows; \emph{no rule}: $\tau = 0$), the mean gain over the base model of \llmbo{} in the metric it is trained on, on GSM8K and MATH-500 (points; $b = 1$, 7-8B and 1.5B non-Instruct models, $u \le 4$, mean over seeds), and the share of these runs returned to $\theta = 0$, per training objective (column blocks); bold: the $\tau$ we use.}
+\label{tab:zero-rule-tau}
+\input{results/tab_zero_rule_tau.tex}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{Effect of the $\theta = 0$ rule, \llmbo{} trained on the pass rate at $T = 1$ ($\tau = \zeroRuleNoisyTau{}$), per model and $u \le 8$ (rows). Paired gap \llmbo{} $-$ GRPO on GSM8K and MATH-500 in avg@4 (points, mean $\pm$ s.e.\ over seed pairs; $b = 1$), without the rule (\emph{no rule}) and with it (\emph{rule}, as in the rest of the paper); \emph{reverted}: share of seeds returned to $\theta = 0$.}
+\label{tab:zero-rule}
+\resizebox{\linewidth}{!}{\input{results/tab_zero_rule_bo.tex}}
+\end{table}
+
+\FloatBarrier
+\clearpage
+
 \section{Greedy accuracy: pooled gaps and training objective}
 \label{app:greedy}
 This appendix pools the greedy paired gaps of Section~\ref{sec:greedy-objective} over models (per model in Appendix~\ref{app:results}) and compares \llmbo{}'s two training objectives seed for seed.
@@ -889,7 +913,8 @@ Lengthscale prior & $\mathrm{LogNormal}(\sqrt{2} + \log(L\sqrt{u}), \sqrt{3})$ \
 Trust region & side $L$ from 0.8, at most 1.6; doubled after 3 successes, halved after $\lceil \max(4, u)/b \rceil$ failures; restart below $0.5^7$ \\
 Acquisition & Thompson sampling over $\min(5000, \max(2000, 200u))$ Sobol candidates in the region \\
 GP data & every trial since the trust region started, plus the $\theta = 0$ replicates \\
-Incumbent and output & the evaluated trial of highest posterior mean, also the trust-region center \\
+Incumbent & the evaluated trial of highest posterior mean, also the trust-region center \\
+Output & the incumbent under a GP fit to every trial, or $\theta = 0$ if its posterior probability of beating $\theta = 0$ is below $\tau = \zeroRuleNoisyTau{}$ (on the pass rate at $T = 1$; on greedy accuracy, the incumbent) \\
 Scoring & the $b$ candidates of a batch in one vLLM call, each a rank-$r$ LoRA with $B = U\Sigma\sum_i v_i P_i$, $A = V^\top$ \\
 \bottomrule
 \end{tabular}
