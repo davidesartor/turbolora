@@ -307,7 +307,7 @@ On Qwen2.5-7B, GRPO with $u = 4$ parameters already gains \gainGrpoMeanQwenUFour
 %\paragraph{Optimizers.}
 GRPO takes 64 prompts $\times$ 4 rollouts at $T = 1$ per step, with the binary math-verify correctness reward, no KL penalty, clip parameter $\epsilon = 0.2$ and a dual clip at $\delta = 2$ that keeps the loss bounded (Appendix~\ref{app:dual-clip}).
 The optimizer used is AdamW 8-bit with a constant learning rate after 10 warm-up steps ($10^{-3}/(r\sqrt{u})$ for TinyLoRA, $10^{-3}/r$ for LoRA-XS, $5 \cdot 10^{-6}$ for LoRA).
-Prompts are capped at 512 tokens and completions at 1024. Each \llmbo{} batch generates the same 256 completions as a GRPO step, one candidate on $n = 256$ prompts ($b = 1$), and \llmbo{} runs as many GP-guided batches as GRPO takes steps, plus its initial and restart designs. It scores candidates on the pass rate under the decoding rule of the evaluation metric: at $T = 1$, GRPO's own objective, for avg@4, and greedily for greedy accuracy (Section~\ref{sec:greedy-objective}; Appendix~\ref{app:objective} compares the two objectives seed for seed). An ablation with $b = 4$ spreads the same 256 completions over four candidates on $n = 64$ prompts each, testing whether evaluating more adapters per completion makes the search more completion-efficient (Appendix~\ref{sec:parallel}). A random-search baseline, which scores a Sobol sequence in \llmbo{}'s search box on the same objective and budget, isolates what the GP contributes (Appendix~\ref{app:sobol}).
+Prompts are capped at 512 tokens and completions at 1024. Each \llmbo{} batch generates the same 256 completions as a GRPO step, one candidate on $n = 256$ prompts ($b = 1$), and \llmbo{} runs as many GP-guided batches as GRPO takes steps, plus its initial design (4096 completions) and restart designs; all are counted wherever we report completions (Section~\ref{sec:efficiency}). It scores candidates on the pass rate under the decoding rule of the evaluation metric: at $T = 1$, GRPO's own objective, for avg@4, and greedily for greedy accuracy (Section~\ref{sec:greedy-objective}; Appendix~\ref{app:objective} compares the two objectives seed for seed). An ablation with $b = 4$ spreads the same 256 completions over four candidates on $n = 64$ prompts each, testing whether evaluating more adapters per completion makes the search more completion-efficient (Appendix~\ref{sec:parallel}). A random-search baseline, which scores a Sobol sequence in \llmbo{}'s search box on the same objective and budget, isolates what the GP contributes (Appendix~\ref{app:sobol}).
 
 
 %\paragraph{Paired seeds.} 
@@ -339,7 +339,8 @@ This is the case for the two Qwen2.5 7B models (Figure~\ref{fig:scaling-qwen}). 
 \includegraphics[width=\linewidth]{results/fig_budget_main.pdf}
 \caption{\llmbo{} against GRPO, gain over the base model in greedy accuracy as a function of training completions generated, on GSM8K (solid) and MATH-500 (dashed, open markers).
 Mean $\pm$ s.e.\ over seeds, averaged over $u \le 4$ and the four 7-8B model families; circles mark where \llmbo{} passes GRPO's final gain (dotted) for good.
-%\llmbo{} ($b = 1$) is trained on greedy accuracy; its adapter at each point is its evaluated trial of highest posterior mean, and its completions are counted from the end of its initial design. Qwen2.5-7B averages the base and Math models, each counted once. Trained on the SimpleRL-Zoo tiers.
+\llmbo{}'s completions include its initial design.
+%\llmbo{} ($b = 1$) is trained on greedy accuracy; its adapter at each point is its evaluated trial of highest posterior mean, and its completions include its initial design. Qwen2.5-7B averages the base and Math models, each counted once. Trained on the SimpleRL-Zoo tiers.
 Each model and $u$ separately in Figure~\ref{fig:budget}.
 }
 \label{fig:budget-main}
@@ -649,11 +650,11 @@ This appendix details the efficiency comparison of Section~\ref{sec:efficiency}:
 \begin{figure}[!htbp]
 \centering
 \includegraphics[width=\linewidth]{results/fig_budget.pdf}
-\caption{Gain of the current adapter over the base model, in greedy accuracy against training completions generated so far, on the two in-distribution tasks at $u \in \{1, 2, 4\}$ (columns), for every model (rows) trained on the SimpleRL-Zoo tiers, mean $\pm$ s.e. \llmbo{} ($b = 1$) is trained on greedy accuracy (Section~\ref{sec:greedy-objective}); its adapter at each point is its evaluated trial of highest posterior mean; its completions are counted from the end of its initial design. Dotted: GRPO at the end of training; gray dashed: the base model.}
+\caption{Gain of the current adapter over the base model, in greedy accuracy against training completions generated so far, on the two in-distribution tasks at $u \in \{1, 2, 4\}$ (columns), for every model (rows) trained on the SimpleRL-Zoo tiers, mean $\pm$ s.e. \llmbo{} ($b = 1$) is trained on greedy accuracy (Section~\ref{sec:greedy-objective}); its adapter at each point is its evaluated trial of highest posterior mean; its completions include its initial design. Dotted: GRPO at the end of training; gray dashed: the base model.}
 \label{fig:budget}
 \end{figure}
 
-We measure effort in generated training completions, independent of hardware: a median GRPO run generates \grpoCompletions{}, a median \llmbo{} run \boCompletions{} after its initial design (restart designs included).
+We measure effort in generated training completions, independent of hardware: a median GRPO run generates \grpoCompletions{}, a median \llmbo{} run \boCompletions{}, initial and restart designs included.
 Figure~\ref{fig:budget} tracks the greedy gain over the base model along the way, against where GRPO ends.
 On the math-specialized models \llmbo{} gets there almost immediately: on Qwen2.5-Math-1.5B at $u = 2$ it passes GRPO's final accuracy with its first GP-guided batch, \reachGreedyMathSmallUTwoGsm{} completions, on both tasks, and ends \budgetEndGreedyMathSmallUTwoGsm{} (GSM8K) and \budgetEndGreedyMathSmallUTwoMathFive{} (MATH-500) points above it; on Qwen2.5-Math-7B at $u = 4$ it does the same on GSM8K and ends \budgetEndGreedyMathUFourGsm{} above. GRPO reaches its final accuracy only at the end of its run. Elsewhere the curves mostly stay within a couple of points of GRPO's final accuracy throughout. Trained on MATH alone (Figure~\ref{fig:budget-mathtrain}), \llmbo{} on Qwen2.5-Math-1.5B is ahead of GRPO's final accuracy from its first batch, \reachGreedyMathSmallUOneGsmMathTrain{} completions, in all six columns, and ends \budgetEndGreedyMathSmallUFourGsmMathTrain{} to \budgetEndGreedyMathSmallUTwoGsmMathTrain{} points above it on GSM8K and \budgetEndGreedyMathSmallUOneMathFiveMathTrain{} to \budgetEndGreedyMathSmallUTwoMathFiveMathTrain{} on MATH-500.
 \subsection{One completion per prompt}
@@ -708,7 +709,7 @@ Beyond the 24\,GB case of Section~\ref{sec:efficiency}, on a 48\,GB card \llmbo{
 \begin{figure}[!htbp]
 \centering
 \includegraphics[width=\linewidth]{results/fig_budget_batch.pdf}
-\caption{Gain of the current adapter over the base model, in greedy accuracy against training completions generated so far, on the two in-distribution tasks at $u \in \{1, 2, 4\}$ (columns), pooled over the four 7-8B families and over the two Qwen2.5 1.5B models (rows; each model counted once), trained on the SimpleRL-Zoo tiers, mean $\pm$ s.e.: GRPO and \llmbo{} trained on greedy accuracy (Section~\ref{sec:greedy-objective}) with $b = 1$ (solid, filled) and $b = 4$ (dashed, open) candidates per batch. \llmbo{}'s adapter at each point is its evaluated trial of highest posterior mean, its completions counted from the end of its initial design. Dotted: GRPO at the end of training; gray dashed: the base model.}
+\caption{Gain of the current adapter over the base model, in greedy accuracy against training completions generated so far, on the two in-distribution tasks at $u \in \{1, 2, 4\}$ (columns), pooled over the four 7-8B families and over the two Qwen2.5 1.5B models (rows; each model counted once), trained on the SimpleRL-Zoo tiers, mean $\pm$ s.e.: GRPO and \llmbo{} trained on greedy accuracy (Section~\ref{sec:greedy-objective}) with $b = 1$ (solid, filled) and $b = 4$ (dashed, open) candidates per batch. \llmbo{}'s adapter at each point is its evaluated trial of highest posterior mean, its completions including its initial design. Dotted: GRPO at the end of training; gray dashed: the base model.}
 \label{fig:budget-batch}
 \end{figure}
 
@@ -770,7 +771,7 @@ At 1.5B its lead on greedy MATH-500 holds or grows, to \poolGreedyGreedyUOneMath
 \begin{figure}[!htbp]
 \centering
 \includegraphics[width=\linewidth]{results/fig_budget_mathtrain.pdf}
-\caption{Gain of the current adapter over the base model, in greedy accuracy against training completions generated so far, on the two in-distribution tasks at $u \in \{1, 2, 4\}$ (columns), for the four Qwen2.5 base and Math models (rows) trained on the SimpleRL-Zoo tiers (solid, filled) and on MATH alone (dashed, open), mean $\pm$ s.e., for GRPO and for \llmbo{} ($b = 1$) trained on greedy accuracy (Section~\ref{sec:greedy-objective}). \llmbo{}'s adapter at each point is its evaluated trial of highest posterior mean, its completions counted from the end of its initial design. Gray dashed: the base model.}
+\caption{Gain of the current adapter over the base model, in greedy accuracy against training completions generated so far, on the two in-distribution tasks at $u \in \{1, 2, 4\}$ (columns), for the four Qwen2.5 base and Math models (rows) trained on the SimpleRL-Zoo tiers (solid, filled) and on MATH alone (dashed, open), mean $\pm$ s.e., for GRPO and for \llmbo{} ($b = 1$) trained on greedy accuracy (Section~\ref{sec:greedy-objective}). \llmbo{}'s adapter at each point is its evaluated trial of highest posterior mean, its completions including its initial design. Gray dashed: the base model.}
 \label{fig:budget-mathtrain}
 \end{figure}
 

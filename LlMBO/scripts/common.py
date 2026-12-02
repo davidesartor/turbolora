@@ -213,19 +213,16 @@ def step_of(p: Path) -> int:
 
 
 def completions_at(seed_dir: Path, run: dict, steps: list[int]) -> dict[int, int]:
-    """Snapshot step -> completions generated up to it; BO skips its initial design but counts restart designs."""
+    """Snapshot step -> completions generated up to it; BO counts its initial and restart designs."""
     if run["loss"] != "turbo":
         return {s: s * COMPLETIONS_PER_STEP for s in steps}
     trials = json.loads((seed_dir / "trials.json").read_text())
     design = {t["batch"]: t["design"] for t in trials}
-    initial = next((b for b in sorted(design) if not design[b]), len(design))
     counts, guided = {}, 0
     for batch in sorted(design):
         guided += not design[batch]
-        counts.setdefault(guided, (batch + 1 - initial) * COMPLETIONS_PER_STEP)
-    return {
-        s: counts.get(s, (len(design) - initial) * COMPLETIONS_PER_STEP) for s in steps
-    }
+        counts.setdefault(guided, (batch + 1) * COMPLETIONS_PER_STEP)
+    return {s: counts.get(s, len(design) * COMPLETIONS_PER_STEP) for s in steps}
 
 
 def search_scores(seed_dir: Path, run: dict) -> dict[str, float] | None:
