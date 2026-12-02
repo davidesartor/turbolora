@@ -415,6 +415,7 @@ CHIP_CARDS = [  # (GPU, GB on the label, usable GiB)
     ("A100", "40", CARDS["40 GB"]),
     ("A100", "80", GPU_GIB["NVIDIA A100-SXM4-80GB"]),
     ("H100", "80", CARDS["80 GB"]),
+    ("H200", "141", 139.84),  # H200 NVL, as Unsloth logs it on the cluster
 ]
 
 
